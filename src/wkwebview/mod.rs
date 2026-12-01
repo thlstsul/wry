@@ -33,7 +33,7 @@ use dpi::{LogicalPosition, LogicalSize};
 #[cfg(target_os = "macos")]
 use objc2::runtime::Bool;
 use objc2::{
-  AllocAnyThread, DeclaredClass, MainThreadOnly, Message,
+  AllocAnyThread, MainThreadOnly, Message,
   rc::Retained,
   runtime::{AnyObject, NSObject, ProtocolObject},
 };
@@ -108,6 +108,70 @@ static COUNTER: Counter = Counter::new();
 
 static WEBVIEW_STATE: LazyLock<RwLock<HashMap<String, WebViewState>>> =
   LazyLock::new(Default::default);
+
+thread_local! {
+  /// A manual reference count of the live webviews using each `WKUserContentController`, keyed by
+  /// the controller's address.
+  ///
+  /// `InnerWebView::new` increments it and `InnerWebView::drop` decrements it, removing the entry
+  /// at zero. A webview built on its opener's configuration (`NewWindowResponse::Create`) shares
+  /// the opener's controller. When the count is already above zero, the new webview skips its init
+  /// scripts and `ipc` handler: the opener's already serve the controller, and removing the
+  /// handler on drop would remove the opener's.
+  ///
+  /// The entry also records whether Wry installed the `ipc` handler on the controller, so the
+  /// last webview removes it even when the webview that installed it is already gone.
+  static CONTROLLER_REF_COUNT: RefCell<HashMap<usize, ControllerUsers>> = RefCell::new(HashMap::new());
+}
+
+#[derive(Default)]
+struct ControllerUsers {
+  count: usize,
+  has_ipc_handler: bool,
+}
+
+/// Increments `controller`'s reference count, returning whether another live webview already uses it.
+fn retain_controller(controller: &WKUserContentController) -> bool {
+  CONTROLLER_REF_COUNT.with(|counts| {
+    let mut counts = counts.borrow_mut();
+    let users = counts.entry(controller as *const _ as usize).or_default();
+    users.count += 1;
+    users.count > 1
+  })
+}
+
+/// Records that Wry installed the `ipc` handler on `controller`.
+fn mark_ipc_handler_installed(controller: &WKUserContentController) {
+  CONTROLLER_REF_COUNT.with(|counts| {
+    if let Some(users) = counts
+      .borrow_mut()
+      .get_mut(&(controller as *const _ as usize))
+    {
+      users.has_ipc_handler = true;
+    }
+  })
+}
+
+/// Decrements `controller`'s reference count, returning whether this was the last webview using
+/// it and Wry's `ipc` handler has to be removed from it.
+fn release_controller(controller: &WKUserContentController) -> bool {
+  CONTROLLER_REF_COUNT.with(|counts| {
+    let mut counts = counts.borrow_mut();
+    let key = controller as *const _ as usize;
+    if let Some(users) = counts.get_mut(&key) {
+      users.count -= 1;
+      if users.count == 0 {
+        counts
+          .remove(&key)
+          .is_some_and(|users| users.has_ipc_handler)
+      } else {
+        false
+      }
+    } else {
+      false
+    }
+  })
+}
 
 struct WebViewState {
   pub protocol_ptrs:
@@ -265,26 +329,25 @@ impl InnerWebView {
         }
 
         let url_scheme_handler_cls = url_scheme_handler::create(&name);
-        let handler: *mut AnyObject = objc2::msg_send![url_scheme_handler_cls, new];
+        let handler: Retained<AnyObject> = objc2::msg_send![url_scheme_handler_cls, new];
         let protocol_index = protocol_ptrs.len();
         protocol_ptrs.push(Rc::from(function));
 
-        let ivar = (*handler)
+        let ivar = handler
           .class()
           .instance_variable(c"protocol_index")
           .unwrap();
-        let ivar_delegate: &mut usize = ivar.load_mut(&mut *handler);
-        *ivar_delegate = protocol_index;
+        *ivar.load_ptr::<usize>(&handler) = protocol_index;
 
-        let ivar = (*handler).class().instance_variable(c"webview_id").unwrap();
-        let ivar_delegate: &mut *mut c_char = ivar.load_mut(&mut *handler);
-        *ivar_delegate = CString::new(webview_id.as_bytes()).unwrap().into_raw();
+        let ivar = handler.class().instance_variable(c"webview_id").unwrap();
+        *ivar.load_ptr::<*mut c_char>(&handler) =
+          CString::new(webview_id.as_bytes()).unwrap().into_raw();
 
         let set_result = objc2::exception::catch(AssertUnwindSafe(|| {
           // <https://developer.apple.com/documentation/webkit/wkwebviewconfiguration/seturlschemehandler(_:forurlscheme:)>
           // Available: macOS 10.13+, iOS 11+
           config.setURLSchemeHandler_forURLScheme(
-            Some(&*(handler.cast::<ProtocolObject<dyn WKURLSchemeHandler>>())),
+            Some(&*(Retained::as_ptr(&handler) as *mut ProtocolObject<dyn WKURLSchemeHandler>)),
             &NSString::from_str(&name),
           );
         }));
@@ -329,17 +392,24 @@ impl InnerWebView {
       if let Some(proxy_config) = attributes.proxy_config {
         let proxy_config = match proxy_config {
           ProxyConfig::Http(endpoint) => {
+            // `nw_*_create_*` return +1 objects, own them so they are released.
             let nw_endpoint = nw_endpoint_t::try_from(endpoint).unwrap();
-            nw_proxy_config_create_http_connect(nw_endpoint, std::ptr::null_mut())
+            let config = nw_proxy_config_create_http_connect(nw_endpoint, std::ptr::null_mut());
+            drop(Retained::from_raw(nw_endpoint));
+            config
           }
           ProxyConfig::Socks5(endpoint) => {
             let nw_endpoint = nw_endpoint_t::try_from(endpoint).unwrap();
-            nw_proxy_config_create_socksv5(nw_endpoint)
+            let config = nw_proxy_config_create_socksv5(nw_endpoint);
+            drop(Retained::from_raw(nw_endpoint));
+            config
           }
         };
 
-        let proxies: Retained<NSArray<NSObject>> = NSArray::arrayWithObject(&*proxy_config);
-        data_store.setValue_forKey(Some(&proxies), ns_string!("proxyConfigurations"));
+        if let Some(proxy_config) = Retained::from_raw(proxy_config) {
+          let proxies: Retained<NSArray<NSObject>> = NSArray::arrayWithObject(&*proxy_config);
+          data_store.setValue_forKey(Some(&proxies), ns_string!("proxyConfigurations"));
+        }
       }
 
       // NOTE: Private API on macOS — `allowsPictureInPictureMediaPlayback` is a private KVC key on WKPreferences.
@@ -550,9 +620,21 @@ impl InnerWebView {
         _preference.setValue_forKey(Some(&_yes), ns_string!("developerExtrasEnabled"));
       }
 
+      // See `CONTROLLER_REF_COUNT`.
+      let shares_controller = retain_controller(&manager);
+      #[cfg(feature = "tracing")]
+      if shares_controller {
+        tracing::debug!(
+          "WebView shares its opener's user content controller; skipping its init scripts and IPC handler"
+        );
+      }
+
       // Message handler
-      let ipc_handler_delegate = if let Some(ipc_handler) = attributes.ipc_handler {
+      let ipc_handler_delegate = if shares_controller {
+        None
+      } else if let Some(ipc_handler) = attributes.ipc_handler {
         let delegate = WryWebViewDelegate::new(manager.clone(), ipc_handler, mtm);
+        mark_ipc_handler_installed(&manager);
         Some(delegate)
       } else {
         None
@@ -644,8 +726,10 @@ impl InnerWebView {
           true,
         );
       }
-      for init_script in attributes.initialization_scripts {
-        w.init(&init_script.script, init_script.for_main_frame_only);
+      if !shares_controller {
+        for init_script in attributes.initialization_scripts {
+          w.init(&init_script.script, init_script.for_main_frame_only);
+        }
       }
 
       // Set user agent
@@ -740,6 +824,12 @@ impl InnerWebView {
             #[cfg(feature = "tracing")]
             span.lock().unwrap().take();
 
+            #[cfg(feature = "tracing")]
+            if !_err.is_null() {
+              let description = (*_err).localizedDescription().to_string();
+              tracing::debug!("Exception during script eval: {description}");
+            }
+
             let mut result = String::new();
 
             if !val.is_null() {
@@ -767,6 +857,11 @@ impl InnerWebView {
           let handler = Some(block2::RcBlock::new(
             move |_val: *mut AnyObject, _err: *mut NSError| {
               span.lock().unwrap().take();
+              #[cfg(feature = "tracing")]
+              if !_err.is_null() {
+                let description = (*_err).localizedDescription().to_string();
+                tracing::debug!("Exception during script eval: {description}");
+              }
             },
           ));
           #[cfg(not(feature = "tracing"))]
@@ -1022,12 +1117,20 @@ impl InnerWebView {
       let parent_frame = parent.frame();
       let webview_frame = self.webview.frame();
 
+      #[cfg(target_os = "macos")]
+      let is_flipped = parent.isFlipped();
+      #[cfg(not(target_os = "macos"))]
+      let is_flipped = false;
+
+      // The inverse of `window_position`.
+      let y = if is_flipped {
+        webview_frame.origin.y
+      } else {
+        parent_frame.size.height - webview_frame.origin.y - webview_frame.size.height
+      };
+
       Ok(Rect {
-        position: LogicalPosition::new(
-          webview_frame.origin.x,
-          parent_frame.size.height - webview_frame.origin.y - webview_frame.size.height,
-        )
-        .into(),
+        position: LogicalPosition::new(webview_frame.origin.x, y).into(),
         size: LogicalSize::new(webview_frame.size.width, webview_frame.size.height).into(),
       })
     }
@@ -1145,27 +1248,27 @@ impl InnerWebView {
     let properties: Retained<NSMutableDictionary<NSHTTPCookiePropertyKey, AnyObject>> =
       NSMutableDictionary::from_slices(
         &[
-          NSHTTPCookieName,
-          NSHTTPCookieValue,
-          NSHTTPCookiePath,
-          NSHTTPCookieDomain,
+          unsafe { NSHTTPCookieName },
+          unsafe { NSHTTPCookieValue },
+          unsafe { NSHTTPCookiePath },
+          unsafe { NSHTTPCookieDomain },
         ],
         &[&name, &value, &path, &domain],
       );
 
     if let Some(max_age_) = cookie.max_age() {
       let max_age = NSString::from_str(&max_age_.whole_seconds().to_string());
-      properties.insert(NSHTTPCookieMaximumAge, &*max_age);
-      properties.insert(NSHTTPCookieVersion, nstring_1);
+      properties.insert(unsafe { NSHTTPCookieMaximumAge }, &*max_age);
+      properties.insert(unsafe { NSHTTPCookieVersion }, nstring_1);
     } else if let Some(dt) = cookie.expires_datetime() {
       let expires = NSDate::dateWithTimeIntervalSince1970(dt.unix_timestamp() as f64);
-      properties.insert(NSHTTPCookieExpires, &*expires);
-      properties.insert(NSHTTPCookieVersion, nstring_0);
+      properties.insert(unsafe { NSHTTPCookieExpires }, &*expires);
+      properties.insert(unsafe { NSHTTPCookieVersion }, nstring_0);
     }
 
     if let Some(secure) = cookie.secure() {
       let secure = if secure { nstring_true } else { nstring_false };
-      properties.insert(NSHTTPCookieSecure, secure);
+      properties.insert(unsafe { NSHTTPCookieSecure }, secure);
     }
 
     if let Some(http_only) = cookie.http_only() {
@@ -1196,8 +1299,10 @@ impl InnerWebView {
       };
     }
 
-    NSHTTPCookie::cookieWithProperties(&properties)
-      .expect("failed to create wkwebview cookie, report this as bug to `wry`")
+    unsafe {
+      NSHTTPCookie::cookieWithProperties(&properties)
+        .expect("failed to create wkwebview cookie, report this as bug to `wry`")
+    }
   }
 
   pub fn cookies_for_url(&self, url: &str) -> Result<Vec<cookie::Cookie<'static>>> {
@@ -1372,8 +1477,17 @@ impl InnerWebView {
 }
 
 pub fn url_from_webview(webview: &WKWebView) -> Result<String> {
-  let url_obj = unsafe { webview.URL().unwrap() };
-  let absolute_url = url_obj.absoluteString().unwrap();
+  // `WKWebView.URL()` is nil when the webview has no active navigation, for
+  // example after a failed initial navigation.
+  let url_obj = unsafe { webview.URL() };
+  let Some(url_obj) = url_obj else {
+    return Err(Error::Io(std::io::Error::other("WKWebView URL is nil")));
+  };
+  let Some(absolute_url) = url_obj.absoluteString() else {
+    return Err(Error::Io(std::io::Error::other(
+      "WKWebView URL absoluteString is nil",
+    )));
+  };
 
   let bytes = {
     let bytes: *const c_char = absolute_url.UTF8String();
@@ -1422,22 +1536,22 @@ pub fn platform_webview_version() -> Result<String> {
 impl Drop for InnerWebView {
   fn drop(&mut self) {
     WEBVIEW_STATE.write().unwrap().remove(&self.id);
+    let remove_ipc_handler = release_controller(&self.manager);
 
-    // We need to drop handler closures here
     unsafe {
-      if let Some(ipc_handler) = self.ipc_handler_delegate.take() {
-        let ipc = ns_string!(IPC_MESSAGE_HANDLER_NAME);
+      // This prevents a segfault on the did_receive hook,
+      // see https://github.com/tauri-apps/wry/pull/700
+      //
+      // The handler may have been installed by a webview sharing this controller that was
+      // dropped earlier, so remove it by name instead of through our own delegate.
+      if remove_ipc_handler {
         // this will decrease the retain count of the ipc handler and trigger the drop
-        ipc_handler
-          .ivars()
-          .controller
-          .removeScriptMessageHandlerForName(ipc);
+        self
+          .manager
+          .removeScriptMessageHandlerForName(ns_string!(IPC_MESSAGE_HANDLER_NAME));
       }
-
       // Remove webview from window's NSView before dropping.
       self.webview.removeFromSuperview();
-      self.webview.retain();
-      self.manager.retain();
     }
   }
 }

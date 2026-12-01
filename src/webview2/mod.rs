@@ -7,7 +7,7 @@ mod util;
 
 use std::{
   borrow::Cow,
-  cell::RefCell,
+  cell::{Cell, RefCell},
   collections::HashSet,
   fmt::Write,
   fs,
@@ -25,7 +25,7 @@ use windows::{
     Foundation::*,
     Globalization::*,
     Graphics::Gdi::*,
-    System::{Com::*, LibraryLoader::GetModuleHandleW},
+    System::Com::*,
     UI::{Input::KeyboardAndMouse::SetFocus, Shell::*, WindowsAndMessaging::*},
   },
   core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, s, w},
@@ -67,19 +67,25 @@ pub(crate) struct InnerWebView {
   pub controller: ICoreWebView2Controller,
   pub webview: ICoreWebView2,
   pub env: ICoreWebView2Environment,
-  // Store FileDropController in here to make sure it gets dropped when
-  // the webview gets dropped, otherwise we'll have a memory leak
-  #[allow(dead_code)]
-  drag_drop_controller: Option<DragDropController>,
+  // Shared with the subclass of the container window, which drops the controller on
+  // `WM_DESTROY`: the container can be destroyed before the webview is dropped (by destroying
+  // its parent window), and the drop targets must be revoked before that.
+  drag_drop_controller: Option<Rc<Cell<Option<DragDropController>>>>,
 }
 
 impl Drop for InnerWebView {
   fn drop(&mut self) {
+    // Revoke the drop targets while the windows they are registered on still exist.
+    if let Some(drag_drop_controller) = &self.drag_drop_controller {
+      let drag_drop_controller = drag_drop_controller.take();
+      drop(drag_drop_controller);
+    }
     let _ = unsafe { self.controller.Close() };
     if self.is_child {
       let _ = unsafe { DestroyWindow(self.hwnd) };
+    } else {
+      unsafe { Self::dettach_parent_subclass(*self.parent.borrow()) }
     }
-    unsafe { Self::dettach_parent_subclass(*self.parent.borrow()) }
   }
 }
 
@@ -166,7 +172,11 @@ impl InnerWebView {
           .cast::<ICoreWebView2Controller4>()
           .and_then(|c| c.SetAllowExternalDrop(false));
       }
-      DragDropController::new(hwnd, handler)
+      let drag_drop_controller = Rc::new(Cell::new(Some(DragDropController::new(hwnd, handler))));
+      unsafe {
+        Self::attach_main_thread_dispatcher(hwnd, Rc::into_raw(drag_drop_controller.clone()) as _);
+      }
+      drag_drop_controller
     });
 
     let w = Self {
@@ -218,13 +228,15 @@ impl InnerWebView {
 
     let class_name = w!("WRY_WEBVIEW");
 
+    let hinstance = util::get_instance_handle();
+
     let class = WNDCLASSEXW {
       cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
       style: CS_HREDRAW | CS_VREDRAW,
       lpfnWndProc: Some(default_window_proc),
       cbClsExtra: 0,
       cbWndExtra: 0,
-      hInstance: unsafe { HINSTANCE(GetModuleHandleW(PCWSTR::null()).unwrap_or_default().0) },
+      hInstance: hinstance,
       hIcon: HICON::default(),
       hCursor: HCURSOR::default(),
       hbrBackground: HBRUSH::default(),
@@ -233,7 +245,30 @@ impl InnerWebView {
       hIconSm: HICON::default(),
     };
 
-    unsafe { RegisterClassExW(&class) };
+    // This fails when the class is registered under this module already: by
+    // an earlier WebView, or by a module that was loaded at this address
+    // before and is gone, since a DLL's classes outlive its unload. The
+    // second names a procedure that is not ours, so replace it.
+    if unsafe { RegisterClassExW(&class) } == 0 {
+      let mut registered = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        ..Default::default()
+      };
+      let stale = unsafe { GetClassInfoExW(Some(hinstance), class_name, &mut registered) }.is_ok()
+        && registered
+          .lpfnWndProc
+          .map(|procedure| procedure as *const ())
+          != Some(default_window_proc as *const ());
+      if stale {
+        // A class that still has a window is in use cannot be unregistered,
+        // and the window is created on it as before.
+        unsafe {
+          if UnregisterClassW(class_name, Some(hinstance)).is_ok() {
+            RegisterClassExW(&class);
+          }
+        }
+      }
+    }
 
     let mut window_styles = WS_CHILD | WS_CLIPCHILDREN;
     if attributes.visible {
@@ -273,7 +308,7 @@ impl InnerWebView {
         height,
         Some(parent),
         None,
-        GetModuleHandleW(PCWSTR::null()).map(Into::into).ok(),
+        Some(hinstance),
         None,
       )?
     };
@@ -866,7 +901,7 @@ impl InnerWebView {
         })),
         token,
       )?;
-      Self::attach_main_thread_dispatcher(hwnd);
+      Self::attach_main_thread_dispatcher(hwnd, 0);
 
       // Download handler
       if attributes.download_started_handler.is_some()
@@ -1132,7 +1167,7 @@ impl InnerWebView {
       token,
     )?;
 
-      Self::attach_main_thread_dispatcher(hwnd);
+      Self::attach_main_thread_dispatcher(hwnd, 0);
 
       Ok(())
     }
@@ -1291,7 +1326,7 @@ impl InnerWebView {
     wparam: WPARAM,
     lparam: LPARAM,
     _uidsubclass: usize,
-    _dwrefdata: usize,
+    dwrefdata: usize,
   ) -> LRESULT {
     unsafe {
       if msg == *EXEC_MSG_ID {
@@ -1301,17 +1336,32 @@ impl InnerWebView {
         return LRESULT(0);
       }
 
+      if msg == WM_DESTROY && dwrefdata != 0 {
+        // Drop the drag drop controller to revoke its drop targets: the descendants of the
+        // container they are registered on still exist at this point.
+        Self::attach_main_thread_dispatcher(hwnd, 0);
+        let drag_drop_controller =
+          Rc::from_raw(dwrefdata as *const Cell<Option<DragDropController>>);
+        let drag_drop_controller = drag_drop_controller.take();
+        drop(drag_drop_controller);
+      }
+
       DefSubclassProc(hwnd, msg, wparam, lparam)
     }
   }
 
-  unsafe fn attach_main_thread_dispatcher(hwnd: HWND) {
+  /// Subclasses the container `hwnd`, or updates the reference data of the subclass if it is
+  /// already attached.
+  ///
+  /// `drag_drop_controller` is either `0` or a `Rc<Cell<Option<DragDropController>>>` turned
+  /// into a raw pointer, which the subclass releases on `WM_DESTROY`.
+  unsafe fn attach_main_thread_dispatcher(hwnd: HWND, drag_drop_controller: usize) {
     unsafe {
       let _ = SetWindowSubclass(
         hwnd,
         Some(Self::main_thread_dispatcher_proc),
         MAIN_THREAD_DISPATCHER_SUBCLASS_ID as _,
-        0,
+        drag_drop_controller,
       );
     }
   }
@@ -1363,7 +1413,7 @@ impl InnerWebView {
           }
         }
 
-        WM_SETFOCUS | WM_ENTERSIZEMOVE => {
+        WM_SETFOCUS => {
           let controller = dwrefdata as *mut ICoreWebView2Controller;
           let _ = (*controller).MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
         }
@@ -1438,15 +1488,58 @@ impl InnerWebView {
       #[cfg(feature = "tracing")]
       let span = tracing::debug_span!("wry::eval").entered();
       let js = HSTRING::from(js);
-      webview.ExecuteScript(
-        &js,
-        &ExecuteScriptCompletedHandler::create(Box::new(|_, res| {
-          #[cfg(feature = "tracing")]
-          drop(span);
-          callback(res);
-          Ok(())
-        })),
-      )
+
+      if let Ok(webview_21) = webview.cast::<ICoreWebView2_21>() {
+        webview_21.ExecuteScriptWithResult(
+          &js,
+          &ExecuteScriptWithResultCompletedHandler::create(Box::new(|error, res| {
+            #[cfg(feature = "tracing")]
+            drop(span);
+
+            let Some(res) = res else {
+              #[cfg(feature = "tracing")]
+              tracing::error!("Failed to eval script: {error:?}");
+              return error;
+            };
+
+            let mut succeeded = FALSE;
+            if res.Succeeded(&mut succeeded).is_ok() && succeeded.as_bool() {
+              let mut pwstr = PWSTR::null();
+              let _ = res.ResultAsJson(&mut pwstr);
+              callback(take_pwstr(pwstr));
+            } else {
+              #[cfg(feature = "tracing")]
+              {
+                let mut pwstr = PWSTR::null();
+                if let Ok(exception) = res.Exception() {
+                  let _ = exception.ToJson(&mut pwstr);
+                }
+                let error_message = take_pwstr(pwstr);
+                tracing::debug!("Exception during script eval: {error_message}");
+              }
+              callback(String::new());
+            }
+
+            Ok(())
+          })),
+        )
+      } else {
+        webview.ExecuteScript(
+          &js,
+          &ExecuteScriptCompletedHandler::create(Box::new(|_error, res| {
+            #[cfg(feature = "tracing")]
+            drop(span);
+
+            #[cfg(feature = "tracing")]
+            if let Err(error) = _error {
+              tracing::debug!("Failed to eval script: {error}");
+            }
+            callback(res);
+
+            Ok(())
+          })),
+        )
+      }
     }
   }
 
@@ -1829,16 +1922,12 @@ impl InnerWebView {
 
     unsafe {
       SetParent(self.hwnd, Some(parent))?;
+      let previous_parent = self.parent.replace(parent);
 
       if !self.is_child {
-        Self::dettach_parent_subclass(*self.parent.borrow());
+        Self::dettach_parent_subclass(previous_parent);
         Self::attach_parent_subclass(parent, &self.controller);
-
-        *self.parent.borrow_mut() = parent;
-
-        let parent_bounds = Self::parent_bounds(parent)?;
-
-        self.set_bounds_inner(parent_bounds, (0, 0).into())?;
+        self.resize_to_parent()?;
       }
     }
 
